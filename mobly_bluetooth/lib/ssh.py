@@ -23,6 +23,8 @@ import errno
 import logging
 import os
 import pathlib
+import re
+import shlex
 import shutil
 import signal
 import socket
@@ -50,6 +52,7 @@ _SFTP_CANNOT_BE_OPENED_DUPLICATEDLY = (
 
 _SIGNAL_CMD_TIMEOUT_SEC = 4
 _WAIT_PROC_EXIT_TIMEOUT_SEC = 30
+_ENV_VAR_NAME_PATTERN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
 
 @dataclasses.dataclass
@@ -515,6 +518,7 @@ class SSHProxy:
 
     Raises:
       SSHNotConnectedError: If sftp is not connected.
+      SSHRemoteError: If a remote directory entry has an invalid filename.
     """
     if self._sftp is None:
       raise SSHNotConnectedError(
@@ -522,6 +526,13 @@ class SSHProxy:
           message=_SFTP_NOT_CONNECTED_ERROR_MESSAGE,
       )
     for entry in self._sftp.listdir_attr(str(remote_dir)):
+      if entry.filename in ('.', '..'):
+        continue
+      if not entry.filename or '/' in entry.filename:
+        raise SSHRemoteError(
+            self,
+            f'Invalid remote filename in {remote_dir}: {entry.filename!r}',
+        )
       entry_path = remote_dir.joinpath(entry.filename)
       if stat.S_ISDIR(entry.st_mode):
         yield from self._get_file_paths_in_remote_directory(entry_path)
@@ -539,15 +550,30 @@ class SSHProxy:
 
     Returns:
       The local paths of the pulled files.
+
+    Raises:
+      SSHRemoteError: If a remote entry attempts to traverse outside the
+        destination directory.
     """
+    dest_root = os.path.abspath(local_dest_dir)
     pulled_files = []
     for remote_filepath in self._get_file_paths_in_remote_directory(
         pathlib.PurePosixPath(remote_src_dir)
     ):
+      rel_path = remote_filepath.relative_to(remote_src_dir)
+      if rel_path.is_absolute() or '..' in rel_path.parts:
+        raise SSHRemoteError(
+            self,
+            f'Remote path {remote_filepath} escapes {remote_src_dir}.',
+        )
       # Use Path.joinpath to avoid messing up the forward/backward slashes.
-      local_filepath = pathlib.Path(local_dest_dir).joinpath(
-          remote_filepath.relative_to(remote_src_dir)
-      )
+      local_filepath = pathlib.Path(local_dest_dir).joinpath(rel_path)
+      resolved_local_path = os.path.abspath(str(local_filepath))
+      if os.path.commonpath([dest_root, resolved_local_path]) != dest_root:
+        raise SSHRemoteError(
+            self,
+            f'Local destination {local_filepath} escapes {local_dest_dir}.',
+        )
       self.pull(str(remote_filepath), str(local_filepath))
       pulled_files.append(str(local_filepath))
     return pulled_files
@@ -594,7 +620,7 @@ class SSHProxy:
     if self.exists(remote_dir):
       command_results = CommandResults()
       self.execute_command(
-          f'rm -rf "{remote_dir}"',
+          f'rm -rf -- {shlex.quote(remote_dir)}',
           ignore_error=True,
           command_results_collector=command_results,
       )
@@ -766,6 +792,8 @@ class SSHProxy:
       timeout: Optional[float] = None,
       ignore_error: bool = False,
       command_results_collector: Optional[CommandResults] = None,
+      stdin_input: str | bytes | None = None,
+      display_command: str | None = None,
   ) -> str:
     """Executes the command in the remote machine.
 
@@ -783,6 +811,12 @@ class SSHProxy:
         operations.
       ignore_error: Whether to raise an exception if the command fails remotely.
       command_results_collector: the container to collect full command results.
+      stdin_input: Optional bytes or UTF-8 string written to remote stdin before
+        closing the write half of the channel. If None, nothing is written to
+        stdin.
+      display_command: Optional redacted command string used in debug logs and
+        raised `ExecuteCommandError` messages instead of `command`. If None,
+        `command` is logged directly.
 
     Returns:
       A string representing stripped stdout of the command.
@@ -791,18 +825,29 @@ class SSHProxy:
       ExecuteCommandError: Raised if not ignoring error and exit code of command
       is greater than 0.
     """
-    self.log.debug('Command to execute on remote machine: %s', command)
+    logged_command = command if display_command is None else display_command
+    self.log.debug('Command to execute on remote machine: %s', logged_command)
 
     channel_ = self.ssh_client.get_transport().open_session()
     if timeout is not None:
       channel_.settimeout(timeout)
 
     channel_.exec_command(command)
+    if stdin_input is not None:
+      stdin_bytes = (
+          stdin_input.encode('utf-8')
+          if isinstance(stdin_input, str)
+          else stdin_input
+      )
+      stdin_file = channel_.makefile('wb')
+      stdin_file.write(stdin_bytes)
+      stdin_file.flush()
+      channel_.shutdown_write()
 
     command_result = _block_and_get_channel_status(channel_)
     self.log.debug(
         'cmd: %s, stdout: %s, stderr: %s, ret: %d',
-        command,
+        logged_command,
         command_result.output,
         command_result.error,
         command_result.exit_code,
@@ -812,7 +857,7 @@ class SSHProxy:
       for key, value in dataclasses.asdict(command_result).items():
         setattr(command_results_collector, key, value)
     if not ignore_error and command_result.exit_code:
-      raise ExecuteCommandError(self, command, command_result)
+      raise ExecuteCommandError(self, logged_command, command_result)
 
     return command_result.output.strip()
 
@@ -922,7 +967,7 @@ class SSHProxy:
       )
 
     try:
-      stdout = self.execute_command(f'cat "{remote_file}"')
+      stdout = self.execute_command(f'cat -- {shlex.quote(remote_file)}')
     except ExecuteCommandError as e:
       raise SSHRemoteError(
           self, f'Error getting remote file: {remote_file}.'
@@ -961,9 +1006,17 @@ class RemotePopen:
       timeout: The time in seconds to wait for the command to finish.
       output_file_path: If set, the stdout and stderr of the remote process will
         be streamed to the file at the given host path.
+
+    Raises:
+      ValueError: If an environment variable name is invalid.
     """
     if environment:
-      mapping = ' '.join([f'{k}={v}' for k, v in environment.items()])
+      env_assignments = []
+      for k, v in environment.items():
+        if not _ENV_VAR_NAME_PATTERN.fullmatch(k):
+          raise ValueError(f'Invalid environment variable name: {k!r}')
+        env_assignments.append(f'{k}={shlex.quote(str(v))}')
+      mapping = ' '.join(env_assignments)
       set_env = f'export {mapping} && '
     else:
       set_env = ''

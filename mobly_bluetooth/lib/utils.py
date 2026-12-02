@@ -15,12 +15,17 @@
 """Common utils used in Mobly Bluetooth reference devices."""
 
 import base64
+from collections.abc import Mapping
+import json
 import re
+from typing import Any
 
 _VALID_ADDRESS_PATTERN = re.compile('([0-9A-Fa-f]{2}:){5}([0-9A-Fa-f]{2})')
 _RAW_ADDRESS_PATTERN = re.compile('^[0-9A-Fa-f]{12}$')
 _ONE_BYTE_PATTERN = re.compile('[0-9A-Fa-f]{2}')
 _RAW_MODEL_ID_PATTERN = re.compile(r'^[0-9A-Fa-f]{6}$')
+_REDACTED_VALUE = '<redacted>'
+_MAX_DETAILED_KEY_MISMATCH_BYTES = 4
 
 
 def is_valid_address(address: str) -> bool:
@@ -77,9 +82,89 @@ def decode_fp_private_key(private_key: str) -> str:
   try:
     decoded_private_key = base64.b64decode(private_key.encode('ascii'))
   except ValueError as e:
-    raise ValueError(f'Invalid Fast Pair private key {private_key}.') from e
+    raise ValueError(
+        'Invalid Fast Pair private key: failed to base64-decode.'
+    ) from e
 
   if len(decoded_private_key) != 32:
-    raise ValueError(f'Invalid Fast Pair private key {private_key}.')
+    raise ValueError(
+        'Invalid Fast Pair private key: expected 32 decoded bytes, got'
+        f' {len(decoded_private_key)}.'
+    )
 
   return decoded_private_key.hex()
+
+
+def redact_config(config: Any) -> Any:
+  """Returns a copy of `config` with non-empty `password` fields redacted."""
+  if isinstance(config, Mapping):
+    redacted: dict[Any, Any] = {}
+    for key, value in config.items():
+      if key == 'password' and value not in ('', None):
+        redacted[key] = _REDACTED_VALUE
+      else:
+        redacted[key] = redact_config(value)
+    return redacted
+  if isinstance(config, list):
+    return [redact_config(item) for item in config]
+  if isinstance(config, tuple):
+    return tuple(redact_config(item) for item in config)
+  if isinstance(config, str) and 'password' in config:
+    try:
+      parsed = json.loads(config)
+    except json.JSONDecodeError:
+      return config
+    if isinstance(parsed, (Mapping, list)):
+      return json.dumps(redact_config(parsed))
+  return config
+
+
+def redact_fp_private_key(hex_key: str | None) -> str:
+  """Returns a head/tail fingerprint of a hex Fast Pair private key."""
+  if hex_key is None:
+    return 'None'
+  if len(hex_key) <= 8:
+    return _REDACTED_VALUE
+  return f'{hex_key[:4]}...{hex_key[-4:]}'
+
+
+def describe_fp_private_key_mismatch(
+    expected_hex: str, actual_hex: str | None
+) -> str:
+  """Describes a Fast Pair private key mismatch without logging the full key."""
+  summary = (
+      f'expected {redact_fp_private_key(expected_hex)},'
+      f' got {redact_fp_private_key(actual_hex)}'
+  )
+  if actual_hex is None:
+    return summary
+  if len(actual_hex) != len(expected_hex):
+    return (
+        f'{summary} (length mismatch: expected {len(expected_hex)} hex chars,'
+        f' got {len(actual_hex)})'
+    )
+
+  total_bytes = len(expected_hex) // 2
+  mismatches: list[tuple[int, str, str]] = []
+  for byte_index in range(total_bytes):
+    offset = byte_index * 2
+    expected_byte = expected_hex[offset : offset + 2]
+    actual_byte = actual_hex[offset : offset + 2]
+    if expected_byte != actual_byte:
+      mismatches.append((byte_index, expected_byte, actual_byte))
+
+  if not mismatches:
+    return summary
+  if len(mismatches) <= _MAX_DETAILED_KEY_MISMATCH_BYTES:
+    details = ', '.join(
+        f'byte[{idx}]: expected {exp}, got {act}'
+        for idx, exp, act in mismatches
+    )
+    return (
+        f'{summary} ({len(mismatches)}/{total_bytes} bytes differ: {details})'
+    )
+  first_index = mismatches[0][0]
+  return (
+      f'{summary} ({len(mismatches)}/{total_bytes} bytes differ; first'
+      f' mismatch at byte[{first_index}])'
+  )

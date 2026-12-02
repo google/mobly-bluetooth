@@ -25,6 +25,7 @@ from typing import Any
 
 import dacite
 from mobly_bluetooth.controllers import bes_device
+from mobly_bluetooth.lib import utils
 
 # Supported controller class names as the value of `controller_type`.
 _SUPPORTED_CONTROLLER_TYPES = (bes_device.MOBLY_CONTROLLER_CONFIG_NAME,)
@@ -43,7 +44,7 @@ class ConfigError(Exception):
       self, message: str, config: dict[str, Any] | None = None
   ) -> None:
     if config is not None:
-      message = f'{message}: {config}'
+      message = f'{message}: {utils.redact_config(config)}'
     super().__init__(message)
 
 
@@ -65,7 +66,7 @@ def from_dicts(configs: Sequence[dict[str, Any]]) -> list[DeviceConfig]:
     raise ConfigError(_DEVICE_EMPTY_CONFIG_MSG)
 
   for config in configs:
-    logging.debug('Parsing TWS device config: %s', config)
+    logging.debug('Parsing TWS device config: %s', utils.redact_config(config))
     device_configs.append(DeviceConfig.from_dict(config))
 
   return device_configs

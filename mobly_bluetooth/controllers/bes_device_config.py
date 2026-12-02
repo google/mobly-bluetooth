@@ -54,7 +54,7 @@ def from_dicts(configs: Sequence[dict[str, Any]]) -> list[DeviceConfig]:
     raise ConfigError(_DEVICE_EMPTY_CONFIG_MSG)
 
   for config in configs:
-    logging.debug('Parsing BES config: %s', config)
+    logging.debug('Parsing BES config: %s', utils.redact_config(config))
     device_configs.append(DeviceConfig.from_dict(config))
 
   return device_configs
@@ -241,7 +241,9 @@ class DeviceConfig:
       )
     except dacite.exceptions.MissingValueError as err:
       raise ConfigError(
-          f'{_CONFIG_MISSING_REQUIRED_KEY_MSG}: {config}'
+          f'{_CONFIG_MISSING_REQUIRED_KEY_MSG}: {utils.redact_config(config)}'
       ) from err
     except ValueError as err:
-      raise ConfigError(f'{_CONFIG_INVALID_VALUE_MSG}: {config}') from err
+      raise ConfigError(
+          f'{_CONFIG_INVALID_VALUE_MSG}: {utils.redact_config(config)}'
+      ) from err

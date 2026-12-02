@@ -24,6 +24,7 @@ import logging
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -88,18 +89,13 @@ _READ_SERIAL_COMMAND = 'cat {serial_port}'
 # Kills any serial reader of ours still holding the port, see
 # `_claim_serial_port()`. Anchored so that it matches the reader itself and
 # not the shell this command runs in.
-_CLAIM_SERIAL_PORT_COMMAND = (
-    "pkill -u {username} -f '^cat {serial_port}$' || true"
-)
+_CLAIM_SERIAL_PORT_COMMAND = 'pkill -u {username} -f {pattern} || true'
 # Same for the audio capture device, see `_claim_capture_device()`.
 # Only these PCM name prefixes open a card exclusively; see
 # `_claim_capture_device()` for why the others are left alone.
 _EXCLUSIVE_CAPTURE_DEVICE_PREFIXES = ('hw:', 'plughw:')
-_CLAIM_CAPTURE_DEVICE_COMMAND = (
-    "pkill -u {username} -f '^arecord .* -D {capture_device} ' || true"
-)
-_WRITE_SERIAL_COMMAND = 'echo -e -n "{command}" > {serial_port}'
-_WRITE_SERIAL_COMMAND_ON_HOST = 'echo {command} > {serial_port}'
+_CLAIM_CAPTURE_DEVICE_COMMAND = 'pkill -u {username} -f {pattern} || true'
+_WRITE_SERIAL_COMMAND = "printf '%s\\r\\n' {command} > {serial_port}"
 
 # The wait time for a command to process
 _SEND_BES_COMMAND_INTERVAL = datetime.timedelta(seconds=1)
@@ -640,26 +636,44 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       self._ssh = ssh_connection
     return self._ssh
 
-  def _execute_command(self, command: str) -> None:
+  def _execute_command(
+      self, command: str, display_command: str | None = None
+  ) -> None:
     """Executes a command to control the serial connection."""
     if self.config.remote_mode:
-      self.ssh.execute_command(command)
-    else:
+      if display_command is None:
+        self.ssh.execute_command(command)
+      else:
+        self.ssh.execute_command(command, display_command=display_command)
+      return
+
+    if display_command is None:
       mobly_utils.run_command(command, shell=True)
+      return
+
+    self.log.debug('Running local command: %s', display_command)
+    result = subprocess.run(
+        command, shell=True, check=False, capture_output=True
+    )
+    if result.returncode != 0:
+      stderr_text = result.stderr.decode('utf-8', errors='replace').strip()
+      raise BesRuntimeError(
+          f'Local command failed (exit code {result.returncode}):'
+          f' {display_command} ({stderr_text})'
+      )
 
   def _configure_serial_connection(self) -> None:
     """Configures the serial connection with BES board."""
+    quoted_serial_port = shlex.quote(self.config.serial_port)
     if not self.config.remote_mode:
       # Set the TTY permissions to avoid permission denied error if the board
       # is connected locally to Mobly host.
       self._execute_command(
-          _SET_TTY_PERMISSIONS_COMMAND.format(
-              serial_port=self.config.serial_port
-          )
+          _SET_TTY_PERMISSIONS_COMMAND.format(serial_port=quoted_serial_port)
       )
     self._execute_command(
         _CONFIG_SERIAL_PORT_COMMAND.format(
-            serial_port=self.config.serial_port,
+            serial_port=quoted_serial_port,
             speed=_DEFAULT_BAUD_RATE,
         )
     )
@@ -675,10 +689,11 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     to open the port kills whatever reader of ours is on it. Idempotent, and
     a no-op in the common case where nothing is there.
     """
+    pattern = f'^cat {re.escape(self.config.serial_port)}$'
     self.ssh.execute_command(
         _CLAIM_SERIAL_PORT_COMMAND.format(
-            username=self.config.username,
-            serial_port=re.escape(self.config.serial_port),
+            username=shlex.quote(self.config.username),
+            pattern=shlex.quote(pattern),
         ),
         timeout=_REMOTE_COMMAND_TIMEOUT_SECONDS,
     )
@@ -700,17 +715,20 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     """
     if not capture_device.startswith(_EXCLUSIVE_CAPTURE_DEVICE_PREFIXES):
       return
+    pattern = f'^arecord .* -D {re.escape(capture_device)} '
     self.ssh.execute_command(
         _CLAIM_CAPTURE_DEVICE_COMMAND.format(
-            username=self.config.username,
-            capture_device=re.escape(capture_device),
+            username=shlex.quote(self.config.username),
+            pattern=shlex.quote(pattern),
         ),
         timeout=_REMOTE_COMMAND_TIMEOUT_SECONDS,
     )
 
   def _start_log_streaming(self, local_log_path: pathlib.Path) -> None:
     """Starts streaming the log output from the BES board."""
-    command = _READ_SERIAL_COMMAND.format(serial_port=self.config.serial_port)
+    command = _READ_SERIAL_COMMAND.format(
+        serial_port=shlex.quote(self.config.serial_port)
+    )
     if self.config.remote_mode:
       self._claim_serial_port()
       self._log_collecting_process = self.ssh.start_remote_process(
@@ -718,7 +736,7 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       )
     else:
       self._log_collecting_process = mobly_utils.start_standing_subprocess(
-          f'{command} > {local_log_path}', shell=True
+          f'{command} > {shlex.quote(str(local_log_path))}', shell=True
       )
 
     self._log_clipper = file_clipper.FileClipper(local_log_path)
@@ -916,41 +934,48 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     self._wait_and_log_board_time(self._output_filename)
 
   def _send_bes_command(
-      self, command: str | enum.StrEnum, wait_response: bool = True
+      self,
+      command: str | enum.StrEnum,
+      wait_response: bool = True,
+      display_command: str | None = None,
   ) -> str:
     """Sends the serial command to the BES devboard."""
     if self._publisher is None:
       raise BesDeviceError(_PUBLISHER_NOT_STARTED_MESSAGE)
+
+    logged_command = str(command)
+    if display_command is not None:
+      logged_command = display_command
+    quoted_serial_port = shlex.quote(self.config.serial_port)
+    write_command = _WRITE_SERIAL_COMMAND.format(
+        command=shlex.quote(str(command)),
+        serial_port=quoted_serial_port,
+    )
+    display_write_command = None
+    if display_command is not None:
+      display_write_command = _WRITE_SERIAL_COMMAND.format(
+          command=shlex.quote(display_command),
+          serial_port=quoted_serial_port,
+      )
 
     with (
         self._publisher.bes_response() as response,
         self._publisher.event(pattern=_COMMAND_NOT_SUPPORTED_PATTERN) as event,
     ):
       time.sleep(_SEND_BES_COMMAND_INTERVAL.total_seconds())
-      if self.config.remote_mode:
-        self._execute_command(
-            _WRITE_SERIAL_COMMAND.format(
-                command=str(command) + '\\r\\n',
-                serial_port=self.config.serial_port,
-            )
-        )
-      else:
-        self._execute_command(
-            _WRITE_SERIAL_COMMAND_ON_HOST.format(
-                command=str(command),
-                serial_port=self.config.serial_port,
-            )
-        )
+      self._execute_command(
+          write_command, display_command=display_write_command
+      )
       if not wait_response:
         return ''
       if not response.wait(timeout=_BES_EXECUTION_TIMEOUT):
         if event.is_set():
           raise BesCommandError(
               error_code=ErrorType.COMMAND_NOT_SUPPORT_ERROR.value,
-              command=command,
+              command=logged_command,
           )
         raise CommandTimeoutError(
-            f'Failed to wait for response of the command: {command}'
+            f'Failed to wait for response of the command: {logged_command}'
         )
       data = response.trigger
       # `response.wait()` ensures data is not None.
@@ -962,7 +987,9 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
           data.message,
       )
       if data.error_code != 0:
-        raise BesCommandError(error_code=data.error_code, command=command)
+        raise BesCommandError(
+            error_code=data.error_code, command=logged_command
+        )
       return data.message
 
   def _get_firmware_version(
@@ -1138,6 +1165,14 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     )
     self.reboot()
 
+  def _validate_device_name(self, name: str, field_name: str) -> None:
+    """Validates that a BES device name cannot break UART command framing."""
+    if any(ch in name for ch in ('"', '\r', '\n', '\x00')):
+      raise ValueError(
+          f'Invalid {field_name} {name!r}: must not contain double quotes or'
+          ' control characters.'
+      )
+
   @override
   def set_name(self, bluetooth_name: str, ble_name: str) -> None:
     """Sets the classic Bluetooth name and BLE name of the device.
@@ -1150,9 +1185,15 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     Args:
       bluetooth_name: The new classic Bluetooth name of the device.
       ble_name: The new BLE name of the device.
+
+    Raises:
+      ValueError: If `bluetooth_name` or `ble_name` contains double quotes or
+        control characters.
     """
+    self._validate_device_name(bluetooth_name, 'bluetooth_name')
+    self._validate_device_name(ble_name, 'ble_name')
     self._send_bes_command(
-        rf'{constants.BESCommand.SET_NAME} \"{bluetooth_name}\" \"{ble_name}\"'
+        f'{constants.BESCommand.SET_NAME} "{bluetooth_name}" "{ble_name}"'
     )
     self.reboot()
 
@@ -1219,13 +1260,18 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
         self.reboot()
       return
 
+    redacted_key_command = (
+        f'{constants.BESCommand.SET_FP_PRIVATE_KEY}'
+        f' {utils.redact_fp_private_key(decoded_private_key)}'
+    )
     for attempt in range(1, _SET_FP_PARAMS_MAX_ATTEMPTS + 1):
       self._send_bes_command(
-          rf'{constants.BESCommand.SET_FP_MODEL_ID} {reversed_model_id}'
+          f'{constants.BESCommand.SET_FP_MODEL_ID} {reversed_model_id}'
       )
       time.sleep(_SEND_BES_COMMAND_INTERVAL.total_seconds())
       self._send_bes_command(
-          rf'{constants.BESCommand.SET_FP_PRIVATE_KEY} {decoded_private_key}'
+          f'{constants.BESCommand.SET_FP_PRIVATE_KEY} {decoded_private_key}',
+          display_command=redacted_key_command,
       )
       # `reboot` clears the cache and refills it from the boot readback.
       self.reboot()
@@ -1235,9 +1281,9 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
         # writes flash again instead of trusting an unverified write.
         self.log.warning(
             'Fast Pair parameter boot readback not captured (model_id=%s,'
-            ' private_key=%s); skipping flash readback verification.',
+            ' private_key_captured=%s); skipping flash readback verification.',
             self._fp_model_id,
-            self._fp_private_key,
+            self._fp_private_key is not None,
         )
         return
 
@@ -1247,24 +1293,27 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       ):
         return
 
+      key_mismatch = utils.describe_fp_private_key_mismatch(
+          decoded_private_key, self._fp_private_key
+      )
       self.log.warning(
           'Fast Pair parameter flash readback mismatch after reboot (attempt'
-          ' %d/%d): expected model_id=%s, got %s; expected private_key=%s, got'
-          ' %s.',
+          ' %d/%d): expected model_id=%s, got %s; private_key %s.',
           attempt,
           _SET_FP_PARAMS_MAX_ATTEMPTS,
           reversed_model_id,
           self._fp_model_id,
-          decoded_private_key,
-          self._fp_private_key,
+          key_mismatch,
       )
 
+    key_mismatch = utils.describe_fp_private_key_mismatch(
+        decoded_private_key, self._fp_private_key
+    )
     raise BesRuntimeError(
         'Failed to set Fast Pair parameters after'
         f' {_SET_FP_PARAMS_MAX_ATTEMPTS} attempts due to flash readback'
         f' mismatch: expected model_id={reversed_model_id}, got'
-        f' {self._fp_model_id}; expected private_key={decoded_private_key},'
-        f' got {self._fp_private_key}.'
+        f' {self._fp_model_id}; private_key {key_mismatch}.'
     )
 
   def set_name_and_fp_params(
@@ -1283,12 +1332,17 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       ble_name: The new BLE name of the device.
       model_id: Google Fast Pair model ID (format XXXXXX or 0xXXXXXX).
       private_key: Google Fast Pair anti-spoofing key (base64, uncompressed).
+
+    Raises:
+      ValueError: If any name, model ID, or private key is invalid.
     """
-    # Validate Fast Pair parameters before sending SET_NAME command.
+    # Validate names and Fast Pair parameters before sending SET_NAME command.
+    self._validate_device_name(bluetooth_name, 'bluetooth_name')
+    self._validate_device_name(ble_name, 'ble_name')
     _ = utils.reverse_fp_model_id(model_id)
     _ = utils.decode_fp_private_key(private_key)
     self._send_bes_command(
-        rf'{constants.BESCommand.SET_NAME} \"{bluetooth_name}\" \"{ble_name}\"'
+        f'{constants.BESCommand.SET_NAME} "{bluetooth_name}" "{ble_name}"'
     )
     time.sleep(_SEND_BES_COMMAND_INTERVAL.total_seconds())
     self._set_fp_params(model_id, private_key, force_reboot_if_cached=True)

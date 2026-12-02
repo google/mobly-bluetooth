@@ -23,6 +23,7 @@ from typing import Any
 
 import dacite
 from mobly_bluetooth.lib import errors
+from mobly_bluetooth.lib import utils
 from typing_extensions import Self
 
 # Error messages used in this module.
@@ -56,9 +57,14 @@ def from_dicts(configs: Sequence[dict[str, Any]]) -> list[DeviceConfig]:
 
   for config in configs:
     if not isinstance(config, dict):
-      raise errors.ConfigError(f'{_DEVICE_CONFIG_NOT_DICT_MSG}: {config}')
+      raise errors.ConfigError(
+          f'{_DEVICE_CONFIG_NOT_DICT_MSG}: {utils.redact_config(config)}'
+      )
 
-    logging.debug('Parsing Bluetooth reference device config: %s', config)
+    logging.debug(
+        'Parsing Bluetooth reference device config: %s',
+        utils.redact_config(config),
+    )
     device_configs.append(DeviceConfig.from_dict(config))
 
   return device_configs
@@ -177,9 +183,9 @@ class DeviceConfig:
       )
     except dacite.exceptions.MissingValueError as err:
       raise errors.ConfigError(
-          f'{_CONFIG_MISSING_REQUIRED_KEY_MSG}: {config}'
+          f'{_CONFIG_MISSING_REQUIRED_KEY_MSG}: {utils.redact_config(config)}'
       ) from err
     except ValueError as err:
       raise errors.ConfigError(
-          f'{_CONFIG_INVALID_VALUE_MSG}: {config}'
+          f'{_CONFIG_INVALID_VALUE_MSG}: {utils.redact_config(config)}'
       ) from err

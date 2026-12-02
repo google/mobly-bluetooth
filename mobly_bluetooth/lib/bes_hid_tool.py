@@ -14,45 +14,36 @@
 
 """HID tool for BES boards."""
 
+from collections.abc import Sequence
 import contextlib
 import datetime
 from importlib import resources
 import logging
 import pathlib
 import re
+import shlex
+import tempfile
 import time
 
 from mobly import utils as mobly_utils
 from mobly_bluetooth.lib import ssh as ssh_lib
 
-# The command to install the hidapi library
+# Package check and installation constants for the hidapi library.
 _HIDAPI_PKG_NAME = 'libhidapi-dev'
-_HIDLIB_LIST_COMMAND = f'apt list --installed | grep {_HIDAPI_PKG_NAME}'
-_HIDLIB_INSTALL_COMMAND_REMOTE = (
-    'echo {password} | sudo -S apt-get --allow-releaseinfo-change update &&'
-    f' sudo apt-get -y install {_HIDAPI_PKG_NAME}'
-)
-_HIDLIB_INSTALL_COMMAND_LOCAL = (
-    f'sudo apt-get update && sudo apt-get -y install {_HIDAPI_PKG_NAME}'
-)
+_DPKG_STATUS_FORMAT = '-f=${Status}'
+_HIDLIB_INSTALLED_STATUS = 'install ok installed'
 _UNUSED_APT_CONFIG_FILE = '/etc/apt/apt.conf.d/99defaultrelease'
-_REMOVE_APT_CONFIG_COMMAND = 'echo {password} | sudo -S rm {config_file}'
 
-# The directory path pattern to save cache files on Raspberry Pi
+# The directory path pattern to save cache files on Raspberry Pi.
 _REMOTE_CACHE_DIR_PATH = '/home/{username}/.cache'
-_LOCAL_CACHE_DIR_PATH = '/tmp'
 
 _DEFAULT_HIDTOOL_SOURCE_NAME = 'hidtool.c'
 _DEFAULT_HIDTOOL_NAME = 'hidtool.o'
 
-_HIDTOOL_COMPILE_COMMAND = 'gcc -o {output_path} {source_path} -lhidapi-hidraw'
-_HIDTOOL_RUN_COMMAND_ON_HOST = 'sudo {tool_path} {command}'
-_HIDTOOL_RUN_COMMAND_ON_RPI = 'echo {password} | sudo -S {tool_path} {command}'
-
-_MCU_VERSION_REGEX = r'V\d\.\d\.\d'
+_MCU_VERSION_PATTERN = re.compile(r'V\d\.\d\.\d')
 _STABLE_MCU_VERSION = 'V1.0.3'
 
-# Timeouts for waiting for the BES boards to be ready
+# Timeouts for waiting for the BES boards to be ready.
 _SHORT_TIMEOUT = datetime.timedelta(seconds=10)
 _LONG_TIMEOUT = datetime.timedelta(seconds=30)
 
@@ -73,17 +64,41 @@ def _hid_tool_code_path() -> contextlib.AbstractContextManager[pathlib.Path]:
   )
 
 
+def _run_remote_sudo(
+    ssh: ssh_lib.SSHProxy,
+    command_args: Sequence[str],
+    password: str,
+) -> str:
+  """Runs a privileged command on Raspberry Pi without exposing the password."""
+  quoted_command = shlex.join(command_args)
+  if password:
+    return ssh.execute_command(
+        f"sudo -S -p '' -- {quoted_command}",
+        stdin_input=f'{password}\n',
+    )
+  return ssh.execute_command(f'sudo -n -- {quoted_command}')
+
+
+def _is_hidapi_installed_local() -> bool:
+  """Returns True if libhidapi-dev is installed on the Mobly host."""
+  ret, stdout, _ = mobly_utils.run_command(
+      ['dpkg-query', '-W', _DPKG_STATUS_FORMAT, _HIDAPI_PKG_NAME]
+  )
+  return ret == 0 and _HIDLIB_INSTALLED_STATUS.encode('utf-8') in stdout
+
+
 def _install_hidapi_lib_local() -> None:
   """Installs hidapi library on Mobly host."""
-  _, stdout, _ = mobly_utils.run_command(_HIDLIB_LIST_COMMAND, shell=True)
-  if stdout:
+  if _is_hidapi_installed_local():
     logging.info('HID library is already installed.')
     return
 
-  mobly_utils.run_command(_HIDLIB_INSTALL_COMMAND_LOCAL, shell=True)
+  mobly_utils.run_command(['sudo', 'apt-get', 'update'])
+  mobly_utils.run_command(
+      ['sudo', 'apt-get', '-y', 'install', _HIDAPI_PKG_NAME]
+  )
 
-  _, stdout, _ = mobly_utils.run_command(_HIDLIB_LIST_COMMAND, shell=True)
-  if _HIDAPI_PKG_NAME.encode() not in stdout:
+  if not _is_hidapi_installed_local():
     raise RuntimeError('Failed to install HID library on host.')
 
 
@@ -93,20 +108,23 @@ def _install_hidapi_lib_remote(
 ) -> None:
   """Installs the hidapi library on Raspberry Pi."""
   try:
-    ssh.execute_command(_HIDLIB_LIST_COMMAND)
-    logging.info('HID library is already installed.')
-    return
+    status_output = ssh.execute_command(
+        shlex.join(['dpkg-query', '-W', _DPKG_STATUS_FORMAT, _HIDAPI_PKG_NAME])
+    )
+    if _HIDLIB_INSTALLED_STATUS in status_output:
+      logging.info('HID library is already installed.')
+      return
   except ssh_lib.SSH_ERRORS:
     pass
 
   if ssh.is_file(_UNUSED_APT_CONFIG_FILE):
-    ssh.execute_command(
-        _REMOVE_APT_CONFIG_COMMAND.format(
-            config_file=_UNUSED_APT_CONFIG_FILE,
-            password=password,
-        )
-    )
-  ssh.execute_command(_HIDLIB_INSTALL_COMMAND_REMOTE.format(password=password))
+    _run_remote_sudo(ssh, ['rm', '-f', _UNUSED_APT_CONFIG_FILE], password)
+  _run_remote_sudo(
+      ssh, ['apt-get', '--allow-releaseinfo-change', 'update'], password
+  )
+  _run_remote_sudo(
+      ssh, ['apt-get', '-y', 'install', _HIDAPI_PKG_NAME], password
+  )
 
 
 def _push_code_file_to_remote(ssh: ssh_lib.SSHProxy, username: str) -> None:
@@ -131,22 +149,21 @@ def _push_code_file_to_remote(ssh: ssh_lib.SSHProxy, username: str) -> None:
     )
 
 
-def _compile_hidtool_local() -> None:
-  """Compiles HID tool source code to a binary on Mobly host."""
-  output_file_path = pathlib.Path(
-      _LOCAL_CACHE_DIR_PATH,
-      _DEFAULT_HIDTOOL_NAME,
-  )
+def _compile_hidtool_local(output_file_path: pathlib.Path) -> None:
+  """Compiles HID tool source code to `output_file_path` on Mobly host."""
   with _hid_tool_code_path() as local_hid_code_path:
-    mobly_utils.run_command(
-        cmd=_HIDTOOL_COMPILE_COMMAND.format(
-            output_path=output_file_path,
-            source_path=local_hid_code_path,
-        ),
-        shell=True,
+    ret, _, stderr = mobly_utils.run_command([
+        'gcc',
+        '-o',
+        str(output_file_path),
+        str(local_hid_code_path),
+        '-lhidapi-hidraw',
+    ])
+  if ret != 0 or not output_file_path.is_file():
+    error_detail = stderr.decode('utf-8', errors='replace').strip()
+    raise FileNotFoundError(
+        f'Failed to compile HID tool (exit code {ret}): {error_detail}'
     )
-  if not output_file_path.is_file():
-    raise FileNotFoundError('Failed to compile HID tool')
   logging.info('HID tool compiled as %s', output_file_path)
 
 
@@ -163,28 +180,29 @@ def _compile_hidtool_remote(ssh: ssh_lib.SSHProxy, username: str) -> None:
     raise RuntimeError('HID tool source file not found.')
 
   ssh.execute_command(
-      command=_HIDTOOL_COMPILE_COMMAND.format(
-          output_path=output_file_path,
-          source_path=remote_hid_code_path,
-      ),
+      shlex.join([
+          'gcc',
+          '-o',
+          output_file_path,
+          remote_hid_code_path,
+          '-lhidapi-hidraw',
+      ])
   )
   logging.info('HID tool compiled as %s', output_file_path)
 
 
-def _run_hidtool_local(action_command: str) -> str:
+def _run_hidtool_local(action_command: str, tool_path: pathlib.Path) -> str:
   """Runs HID tool on Mobly host."""
-  tool_path = pathlib.Path(
-      _LOCAL_CACHE_DIR_PATH,
-      _DEFAULT_HIDTOOL_NAME,
-  )
   logging.info('HID run command: %s', action_command)
-  return mobly_utils.run_command(
-      _HIDTOOL_RUN_COMMAND_ON_HOST.format(
-          tool_path=tool_path, command=action_command
-      ),
-      shell=True,
+  ret, stdout, stderr = mobly_utils.run_command(
+      ['sudo', str(tool_path), action_command],
       universal_newlines=True,
-  )[1]
+  )
+  if ret != 0:
+    raise RuntimeError(
+        f'HID command {action_command!r} failed (exit code {ret}): {stderr}'
+    )
+  return stdout
 
 
 def _run_hidtool_remote(
@@ -198,17 +216,11 @@ def _run_hidtool_remote(
       _REMOTE_CACHE_DIR_PATH.format(username=username),
       _DEFAULT_HIDTOOL_NAME,
   )
-  cmd = _HIDTOOL_RUN_COMMAND_ON_RPI.format(
-      password=password,
-      tool_path=tool_path,
-      command=action_command,
-  )
-
   logging.info('HID run command: %s', action_command)
-  return ssh.execute_command(cmd)
+  return _run_remote_sudo(ssh, [str(tool_path), action_command], password)
 
 
-def _check_mcu_version_local() -> None:
+def _check_mcu_version_local(tool_path: pathlib.Path) -> None:
   """Checks if the MCU version is a stable version on Mobly host.
 
   BES v2 board has 2 USB ports, 1 for remote control and 1 for data streaming.
@@ -219,11 +231,14 @@ def _check_mcu_version_local() -> None:
   the current MCU version is a stable version. If not, please file a ticket to
   the lab team to flash the MCU firmware.
 
+  Args:
+    tool_path: Path to the compiled local `hidtool` binary.
+
   Raises:
     RuntimeError: If the MCU version is not a stable version.
   """
-  version_result = _run_hidtool_local('WLTVER?')
-  for matched in re.findall(_MCU_VERSION_REGEX, version_result):
+  version_result = _run_hidtool_local('WLTVER?', tool_path)
+  for matched in _MCU_VERSION_PATTERN.findall(version_result):
     if matched != _STABLE_MCU_VERSION:
       raise RuntimeError(
           f'Current MCU version {matched} is not a stable version.'
@@ -254,7 +269,7 @@ def _check_mcu_version_remote(
     RuntimeError: If the MCU version is not a stable version.
   """
   version_result = _run_hidtool_remote('WLTVER?', ssh, username, password)
-  for matched in re.findall(_MCU_VERSION_REGEX, version_result):
+  for matched in _MCU_VERSION_PATTERN.findall(version_result):
     if matched != _STABLE_MCU_VERSION:
       raise RuntimeError(
           f'Current MCU version {matched} is not a stable version.'
@@ -292,15 +307,17 @@ def power_on_local() -> None:
   # 1. Install required libraries on host.
   _install_hidapi_lib_local()
 
-  # 2. Compile the HID tool on host.
-  _compile_hidtool_local()
+  # 2. Compile and run the HID tool inside a private temporary directory.
+  with tempfile.TemporaryDirectory() as temp_dir:
+    tool_path = pathlib.Path(temp_dir, _DEFAULT_HIDTOOL_NAME)
+    _compile_hidtool_local(tool_path)
 
-  # 3. Check the MCU version.
-  _check_mcu_version_local()
-  time.sleep(_SHORT_TIMEOUT.total_seconds())
+    # 3. Check the MCU version.
+    _check_mcu_version_local(tool_path)
+    time.sleep(_SHORT_TIMEOUT.total_seconds())
 
-  # 4. Run power on and reboot commands one by one to recover the BES boards.
-  _run_hidtool_local('mobly_test:power_on')
-  time.sleep(_LONG_TIMEOUT.total_seconds())
-  _run_hidtool_local('mobly_test:reboot')
-  time.sleep(_LONG_TIMEOUT.total_seconds())
+    # 4. Run power on and reboot commands one by one to recover the BES boards.
+    _run_hidtool_local('mobly_test:power_on', tool_path)
+    time.sleep(_LONG_TIMEOUT.total_seconds())
+    _run_hidtool_local('mobly_test:reboot', tool_path)
+    time.sleep(_LONG_TIMEOUT.total_seconds())

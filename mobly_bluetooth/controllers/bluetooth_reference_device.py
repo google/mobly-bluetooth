@@ -59,6 +59,7 @@ from mobly import signals
 from mobly_bluetooth.controllers import bes_device
 from mobly_bluetooth.controllers import bluetooth_reference_device_base
 from mobly_bluetooth.controllers import tws_device
+from mobly_bluetooth.lib import utils
 
 # This is used in the config file located in the test lab's home directory.
 MOBLY_CONTROLLER_CONFIG_NAME = 'BluetoothReferenceDevice'
@@ -111,7 +112,10 @@ def create(
 
   devices = []
   for config in configs:
-    logging.debug('Create Bluetooth reference device from config: %s', config)
+    logging.debug(
+        'Create Bluetooth reference device from config: %s',
+        utils.redact_config(config),
+    )
 
     if 'controller_name' not in config:
       raise Error(_CONFIG_MISSING_REQUIRED_KEY_MSG)

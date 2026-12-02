@@ -33,9 +33,15 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  size_t cmd_len = strlen(argv[1]);
+  if (cmd_len >= SEND_SIZE - 1) {
+    fprintf(stderr, "Command too long (max %d bytes).\n", SEND_SIZE - 2);
+    return 1;
+  }
+
   unsigned char send_buf[SEND_SIZE];
-  memset(send_buf, 0, SEND_SIZE);
-  strcpy(send_buf + 1, argv[1]);
+  memset(send_buf, 0, sizeof(send_buf));
+  memcpy(send_buf + 1, argv[1], cmd_len);
 
   printf("++hidapi test %s\n\r", __DATE__);
   int res = hid_init();
@@ -71,15 +77,17 @@ int main(int argc, char *argv[]) {
     }
     printf("HID write length = %d\n\r", res);
 
-    unsigned char recv_buf[RECV_SIZE];
-    memset(recv_buf, 0, RECV_SIZE);
+    unsigned char recv_buf[RECV_SIZE + 1];
+    memset(recv_buf, 0, sizeof(recv_buf));
     res = hid_read_timeout(handle, recv_buf, RECV_SIZE, TIMEOUT);
-    if (res == -1) {
+    if (res < 0) {
       printf("HID read failed. Error: %ls\r\n", hid_error(handle));
+      hid_close(handle);
       failed_count++;
       temp = temp->next;
       continue;
     }
+    recv_buf[res] = '\0';
     printf("HID read length: %d, data: %s\n\r", res, recv_buf + 1);
 
     hid_close(handle);
