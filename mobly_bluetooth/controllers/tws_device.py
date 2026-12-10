@@ -586,6 +586,16 @@ class TwsDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
         raise_on_exception=True,
     )
 
+  def is_tws_connected(self) -> bool:
+    """Returns True if the TWS peer link and state sync are established."""
+    return self._primary_device.is_tws_connected()
+
+  def wait_for_tws_connected(
+      self, timeout: datetime.timedelta | None = None
+  ) -> None:
+    """Waits until the TWS peer link and state sync are established."""
+    self._primary_device.wait_for_tws_connected(timeout=timeout)
+
   def get_box_open_state(self) -> bool:
     """Gets whether the charging box is open on both TWS boards.
 
@@ -828,6 +838,14 @@ class TwsDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       The volume level of the device.
     """
     return self._primary_device.get_volume()
+
+  def get_ble_volume(self) -> int:
+    """Gets the LE Audio (BLE) volume of the device.
+
+    Returns:
+      The BLE volume level of the device.
+    """
+    return self._primary_device.get_ble_volume()
 
   def call_accept(self) -> None:
     """Accepts a phone call."""

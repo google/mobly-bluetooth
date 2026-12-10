@@ -110,6 +110,7 @@ _FIRMWARE_BUILD_DATE_PATTERN = re.compile(r'.*BUILD_DATE=(?P<build_date>.*)')
 _FIRMWARE_VERSION_PATTERN = re.compile(r'.*REV_INFO=(?P<version>.*)')
 _DEVICE_INFO_PATTERN = re.compile(r'(?P<key>.*): (?P<value>.*)')
 _GET_VOLUME_PATTERN = re.compile(r'volume=(?P<level>\d+)')
+_GET_BLE_VOLUME_PATTERN = re.compile(r'BLE volume=(?P<level>\d+)')
 _GET_BATTERY_LEVEL_PATTERN = re.compile(r'.*battery_level: (?P<level>\d+).*')
 _GET_BATTERY_LEVEL_TWS_PATTERN = re.compile(
     r'Main ear battery_level: (?P<left_level>\d+)\nRemote ear battery_level:'
@@ -1165,6 +1166,29 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     )
     self.reboot()
 
+  def set_peer_address(
+      self, primary_address: str, secondary_address: str
+  ) -> None:
+    """Sets the primary and secondary TWS peer Bluetooth addresses.
+
+    Args:
+      primary_address: The Bluetooth MAC address of the primary earbud.
+      secondary_address: The Bluetooth MAC address of the secondary earbud.
+
+    Raises:
+      ValueError: If either Bluetooth address is not valid.
+    """
+    if not utils.is_valid_address(primary_address):
+      raise ValueError(f'Invalid primary Bluetooth address {primary_address}.')
+    if not utils.is_valid_address(secondary_address):
+      raise ValueError(
+          f'Invalid secondary Bluetooth address {secondary_address}.'
+      )
+    self._send_bes_command(
+        f'{constants.BESCommand.SET_TWS_ADDRESS} {primary_address}'
+        f' {secondary_address}'
+    )
+
   def _validate_device_name(self, name: str, field_name: str) -> None:
     """Validates that a BES device name cannot break UART command framing."""
     if any(ch in name for ch in ('"', '\r', '\n', '\x00')):
@@ -1453,6 +1477,39 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     self._send_bes_command(
         constants.BESCommand.TWS_PAIRING,
         wait_response=(True if self.is_v2 else False),
+    )
+
+  @override
+  def is_tws_connected(self) -> bool:
+    """Returns True if the TWS peer link and state sync are established."""
+    try:
+      self.get_battery_level_tws()
+      return True
+    except BesRuntimeError:
+      return False
+
+  @override
+  def wait_for_tws_connected(
+      self, timeout: datetime.timedelta | None = None
+  ) -> None:
+    """Waits until the TWS peer link and state sync are established.
+
+    Args:
+      timeout: Maximum time to wait. Defaults to `_REBOOT_TIMEOUT`.
+
+    Raises:
+      BesRuntimeError: If the TWS peer does not synchronize within `timeout`.
+    """
+    wait_timeout = _REBOOT_TIMEOUT if timeout is None else timeout
+    deadline = time.perf_counter() + wait_timeout.total_seconds()
+    while time.perf_counter() <= deadline:
+      if self.is_tws_connected():
+        self.log.info('TWS peer connection and battery sync verified.')
+        return
+      time.sleep(1.0)
+    raise BesRuntimeError(
+        f'TWS peer did not synchronize within'
+        f' {wait_timeout.total_seconds():.0f}s.'
     )
 
   @enum.unique
@@ -1791,6 +1848,24 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       return int(matched['level'])
     raise BesRuntimeError(
         f'Failed to get volume level from command result: {result}'
+    )
+
+  @override
+  def get_ble_volume(self) -> int:
+    """Gets the LE Audio (BLE) volume of the device.
+
+    Returns:
+      The BLE volume level of the device.
+
+    Raises:
+      BesRuntimeError: If failed to get a valid BLE volume level from the BES
+        response.
+    """
+    result = self._send_bes_command(constants.BESCommand.GET_VOLUME)
+    if matched := _GET_BLE_VOLUME_PATTERN.search(result):
+      return int(matched['level'])
+    raise BesRuntimeError(
+        f'Failed to get BLE volume level from command result: {result}'
     )
 
   @override

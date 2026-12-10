@@ -64,11 +64,47 @@ from mobly_bluetooth.lib import utils
 # This is used in the config file located in the test lab's home directory.
 MOBLY_CONTROLLER_CONFIG_NAME = 'BluetoothReferenceDevice'
 
-# The supported device class list.
+# The built-in supported device class list.
 _SUPPORTED_DEVICE_CLASSES = immutabledict.immutabledict({
     bes_device.MOBLY_CONTROLLER_CONFIG_NAME: bes_device,
     tws_device.MOBLY_CONTROLLER_CONFIG_NAME: tws_device,
 })
+
+# Additional controller modules registered at runtime via
+# `register_device_class()`.
+_REGISTERED_DEVICE_CLASSES: dict[str, Any] = {}
+
+
+def register_device_class(name: str, device_module: Any) -> None:
+  """Registers a custom Bluetooth reference device controller module.
+
+  Args:
+    name: The `controller_name` key used in Mobly testbed configs.
+    device_module: A Mobly controller module providing a `create(configs)`
+      function.
+
+  Raises:
+    ValueError: If `name` is empty or `device_module` has no callable `create`.
+  """
+  if not name:
+    raise ValueError('Device class name must be non-empty.')
+  if not callable(getattr(device_module, 'create', None)):
+    raise ValueError(
+        f'Device module for {name!r} must provide a callable `create` function.'
+    )
+  _REGISTERED_DEVICE_CLASSES[name] = device_module
+
+
+def unregister_device_class(name: str) -> None:
+  """Removes a previously registered custom controller module if present."""
+  _REGISTERED_DEVICE_CLASSES.pop(name, None)
+
+
+def _get_device_class(name: str) -> Any | None:
+  """Looks up a controller module by name, preferring custom registrations."""
+  if name in _REGISTERED_DEVICE_CLASSES:
+    return _REGISTERED_DEVICE_CLASSES[name]
+  return _SUPPORTED_DEVICE_CLASSES.get(name)
 
 # Error messages used in this module.
 _DEVICE_EMPTY_CONFIG_MSG = 'Configuration is empty, abort!'
@@ -120,15 +156,14 @@ def create(
     if 'controller_name' not in config:
       raise Error(_CONFIG_MISSING_REQUIRED_KEY_MSG)
 
-    if config['controller_name'] not in _SUPPORTED_DEVICE_CLASSES:
+    device_class = _get_device_class(config['controller_name'])
+    if device_class is None:
       raise DeviceNotSupportedError(
           f'Device class {config["controller_name"]} is not supported.'
       )
 
     try:
-      devices.extend(
-          _SUPPORTED_DEVICE_CLASSES[config['controller_name']].create([config])
-      )
+      devices.extend(device_class.create([config]))
     except Exception as e:
       raise Error(
           'Failed to create Bluetooth reference device class'

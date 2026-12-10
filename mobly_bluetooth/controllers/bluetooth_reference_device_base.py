@@ -488,6 +488,29 @@ class BluetoothReferenceDeviceBase(metaclass=abc.ABCMeta):
       The volume level of the device.
     """
 
+  def get_ble_volume(self) -> int:
+    """Gets the LE Audio (BLE) volume of the device.
+
+    Returns:
+      The BLE volume level of the device.
+    """
+    raise NotImplementedError('`get_ble_volume` is not implemented.')
+
+  def is_tws_connected(self) -> bool:
+    """Returns True if the TWS peer link and state sync are established."""
+    raise NotImplementedError('`is_tws_connected` is not implemented.')
+
+  def wait_for_tws_connected(
+      self, timeout: datetime.timedelta | None = None
+  ) -> None:
+    """Waits until the TWS peer link and state sync are established.
+
+    Args:
+      timeout: Maximum time to wait. If None, uses the controller default.
+    """
+    del timeout
+    raise NotImplementedError('`wait_for_tws_connected` is not implemented.')
+
   @abc.abstractmethod
   def call_accept(self) -> None:
     """Accepts a phone call."""
