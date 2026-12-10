@@ -217,7 +217,7 @@ class AudioRecorder:
   _recorder_process: ssh_lib.RemotePopen | subprocess.Popen[Any] | None = None
   _config: AudioRecorderConfig | None = None
 
-  recording_filename: pathlib.Path | None = None
+  recording_filename: pathlib.PurePath | None = None
   recorder_log_filename: pathlib.Path | None = None
 
   def __init__(self, ssh: ssh_lib.SSHProxy | None = None) -> None:
@@ -300,22 +300,22 @@ class AudioRecorder:
         f'audio_log_{timestamp}.txt',
     )
 
+    filename = _RECORDING_FILENAME_PATTERN.format(
+        prefix=prefix,
+        capture_device=capture_device,
+        timestamp=timestamp,
+    )
     if self._ssh is None:
       # Recording file is saved in the same directory as the recorder log file
       # on the local host if the audio recorder is started locally.
       recording_log_dir = log_dir if log_dir else tempfile.gettempdir()
+      self.recording_filename = pathlib.Path(recording_log_dir, filename)
     else:
-      # Recording file is saved to `/tmp` directory on the remote host if the
-      # audio recorder is started remotely.
-      recording_log_dir = _RECORDING_REMOTE_DIRCTORY
-    self.recording_filename = pathlib.Path(
-        recording_log_dir,
-        _RECORDING_FILENAME_PATTERN.format(
-            prefix=prefix,
-            capture_device=capture_device,
-            timestamp=timestamp,
-        ),
-    )
+      # Recording file is saved to `/tmp` on the remote Linux host; keep POSIX
+      # separators even when the Mobly host is Windows.
+      self.recording_filename = pathlib.PurePosixPath(
+          _RECORDING_REMOTE_DIRCTORY, filename
+      )
 
     cmd = (
         f'arecord -f {shlex.quote(sample_format)} -r {sample_rate}'

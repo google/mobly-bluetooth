@@ -16,14 +16,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 import contextlib
 import dataclasses
 import errno
+import io
 import logging
 import os
 import pathlib
 import re
+import selectors
 import shlex
 import shutil
 import signal
@@ -53,6 +55,33 @@ _SFTP_CANNOT_BE_OPENED_DUPLICATEDLY = (
 _SIGNAL_CMD_TIMEOUT_SEC = 4
 _WAIT_PROC_EXIT_TIMEOUT_SEC = 30
 _ENV_VAR_NAME_PATTERN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+# Max bytes and poll window for ProxyCommand stderr capture on connect failure.
+_PROXY_STDERR_READ_BYTES = 4096
+_PROXY_STDERR_POLL_TIMEOUT_SEC = 0.05
+_PARAMIKO_LOG_LOCK = threading.Lock()
+
+
+def _read_proxy_stderr(proxy_command: paramiko.ProxyCommand | None) -> str:
+  """Reads bounded ProxyCommand stderr using a short non-blocking poll."""
+  stderr = getattr(getattr(proxy_command, 'process', None), 'stderr', None)
+  if stderr is None:
+    return ''
+  try:
+    fd = stderr.fileno()
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+      return ''
+    with selectors.DefaultSelector() as selector:
+      selector.register(fd, selectors.EVENT_READ)
+      if not selector.select(_PROXY_STDERR_POLL_TIMEOUT_SEC):
+        return ''
+    # Use raw os.read() so we never block waiting for EOF on a live subprocess.
+    return (
+        os.read(fd, _PROXY_STDERR_READ_BYTES)
+        .decode('utf-8', errors='replace')
+        .strip()
+    )
+  except (AttributeError, OSError, ValueError, TypeError):
+    return ''
 
 
 @dataclasses.dataclass
@@ -220,6 +249,45 @@ class SSHProxy:
     transport = self.ssh_client.get_transport()
     return transport is not None and transport.is_active()
 
+  @contextlib.contextmanager
+  def _capture_connect_diagnostics(self) -> Iterator[None]:
+    """Buffers Paramiko debug logs and ProxyCommand stderr on connect failure."""
+    log_stream = io.StringIO()
+    log_handler = logging.StreamHandler(log_stream)
+    log_handler.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
+    paramiko_logger = None
+    # Guard for SSHClient test doubles or shims without set_log_channel.
+    if hasattr(self.ssh_client, 'set_log_channel'):
+      # Sanitize dots/colons so IP addresses do not split logging hierarchy.
+      safe_host = self._hostname.replace('.', '_').replace(':', '_')
+      log_channel = f'paramiko.mobly.{safe_host}_{self._ssh_port}'
+      self.ssh_client.set_log_channel(log_channel)
+      paramiko_logger = logging.getLogger(log_channel)
+      with _PARAMIKO_LOG_LOCK:
+        paramiko_logger.propagate = False
+        paramiko_logger.setLevel(logging.DEBUG)
+        paramiko_logger.addHandler(log_handler)
+    try:
+      yield
+    except SSH_ERRORS as e:
+      details = []
+      if paramiko_log := log_stream.getvalue().strip():
+        details.append(f'Paramiko SSH debug log:\n{paramiko_log}')
+      if proxy_stderr := _read_proxy_stderr(self._proxy_command):
+        details.append(f'ProxyCommand stderr:\n{proxy_stderr}')
+      if details:
+        note = '\n'.join(details)
+        self.log.debug('SSH connection failed:\n%s', note)
+        e.add_note(note)
+      raise
+    finally:
+      if paramiko_logger is not None:
+        with _PARAMIKO_LOG_LOCK:
+          paramiko_logger.removeHandler(log_handler)
+          if not paramiko_logger.handlers:
+            paramiko_logger.setLevel(logging.NOTSET)
+            paramiko_logger.propagate = True
+
   def connect(
       self,
       timeout: float | None = None,
@@ -246,25 +314,26 @@ class SSHProxy:
     """
     self.log.info('Connecting to %s:%d', self._hostname, self._ssh_port)
 
-    self.ssh_client.connect(
-        self._hostname,
-        port=self._ssh_port,
-        username=self._username,
-        password=self._password,
-        allow_agent=self._allow_agent,
-        key_filename=self._ssh_keyfile,
-        sock=self._proxy_command,
-        timeout=timeout,
-        banner_timeout=banner_timeout,
-    )
+    with self._capture_connect_diagnostics():
+      self.ssh_client.connect(
+          self._hostname,
+          port=self._ssh_port,
+          username=self._username,
+          password=self._password,
+          allow_agent=self._allow_agent,
+          key_filename=self._ssh_keyfile,
+          sock=self._proxy_command,
+          timeout=timeout,
+          banner_timeout=banner_timeout,
+      )
 
-    # The transport only exists once the connection is established.
-    transport = self.ssh_client.get_transport()
-    if keepalive_interval > 0 and transport is not None:
-      transport.set_keepalive(keepalive_interval)
+      # The transport only exists once the connection is established.
+      transport = self.ssh_client.get_transport()
+      if keepalive_interval > 0 and transport is not None:
+        transport.set_keepalive(keepalive_interval)
 
-    if open_sftp:
-      self.open_sftp()
+      if open_sftp:
+        self.open_sftp()
 
   def open_sftp(self) -> None:
     """Opens an SFTP session.
