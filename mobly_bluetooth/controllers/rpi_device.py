@@ -34,6 +34,7 @@ from mobly_bluetooth.controllers import rpi_device_config as device_config
 from mobly_bluetooth.lib import bes_manager as bes_manager_lib
 from mobly_bluetooth.lib import build_info as build_info_lib
 from mobly_bluetooth.lib import errors
+from mobly_bluetooth.lib import host_platform
 from mobly_bluetooth.lib import rpi_audio_recorder as audio_recorder_lib
 from mobly_bluetooth.lib import ssh as cros_ssh_lib
 from mobly_bluetooth.lib import tws_manager as tws_manager_lib
@@ -254,7 +255,9 @@ class RpiDevice:
     self._policy = self._RecoveryPolicy.RECOVER
 
     # logging.log_path only exists when this is used in a Mobly test run.
-    log_path_base = getattr(logging, 'log_path', '/tmp/logs')
+    log_path_base = getattr(logging, 'log_path', None)
+    if log_path_base is None:
+      log_path_base = host_platform.get_default_log_root()
     device_log_directory_name = mobly_logger.sanitize_filename(
         f'{self._CONTROLLER_LOG_NAME}_{config.hostname}:{config.ssh_port}'
     )

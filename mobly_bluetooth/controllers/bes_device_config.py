@@ -23,6 +23,7 @@ import logging
 from typing import Any
 
 import dacite
+from mobly_bluetooth.lib import host_platform
 from mobly_bluetooth.lib import utils
 
 # Error messages used in this module.
@@ -30,6 +31,7 @@ _DEVICE_EMPTY_CONFIG_MSG = 'Configuration is empty, abort!'
 _CONFIG_MISSING_REQUIRED_KEY_MSG = 'Missing required key in config'
 _CONFIG_INVALID_VALUE_MSG = 'Invalid value in config'
 _INVALID_BLUETOOTH_ADDRESS_MSG = 'Invalid Bluetooth address'
+_INVALID_SERIAL_PORT_MSG = 'Invalid serial port'
 
 
 class ConfigError(Exception):
@@ -66,7 +68,8 @@ class DeviceConfig:
 
   Attributes:
     serial_port: The serial port of the BES dev board connected to the Mobly
-      host or the Raspberry Pi.
+      host or the Raspberry Pi: a device path under `/dev/`, such as
+      `/dev/ttyUSB0`, or a Windows COM port, such as `COM3`.
     bluetooth_address: The Bluetooth MAC address of the BES dev board connected
       to the Mobly host or the Raspberry Pi.
     remote_mode: Whether the BES dev board is connected to a remote Linux-based
@@ -87,6 +90,10 @@ class DeviceConfig:
       that placeholders within the SSH command, such as '%h' and '%p', will not
       be substituted with the hostname and port when a proxy command is used.
     audio_configs: The configuration for audio recording from the BES dev board.
+    enable_hard_reset: Whether to attempt USB HID hard power-on recovery when
+      initial BES connection fails. Defaults to True in `remote_mode` and on
+      hosts whose `HostPlatform.default_enable_hard_reset` is True, and False
+      otherwise.
     dimensions: The field for user to pass testbed dimensions or custom configs
       of the BES device.
   """
@@ -105,6 +112,9 @@ class DeviceConfig:
   password: str = ''
   keyfile: str | None = None
   proxy_command: str | None = None
+
+  # Recovery behavior config.
+  enable_hard_reset: bool | None = None
 
   @dataclasses.dataclass
   class AudioConfig:
@@ -135,6 +145,19 @@ class DeviceConfig:
   dimensions: dict[str, Any] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
+    if self.remote_mode:
+      if not host_platform.is_valid_posix_serial_port_name(self.serial_port):
+        raise ConfigError(
+            f'{_INVALID_SERIAL_PORT_MSG} for remote_mode, expected a POSIX'
+            f' device path under /dev/: {self.serial_port!r}'
+        )
+    elif not host_platform.get_host_platform().is_valid_serial_port(
+        self.serial_port
+    ):
+      raise ConfigError(
+          f'{_INVALID_SERIAL_PORT_MSG} for the current host platform:'
+          f' {self.serial_port!r}'
+      )
     if not utils.is_valid_address(self.bluetooth_address):
       raise ConfigError(
           f'{_INVALID_BLUETOOTH_ADDRESS_MSG}: {self.bluetooth_address}'
@@ -148,6 +171,11 @@ class DeviceConfig:
       raise ConfigError(
           f'{_CONFIG_MISSING_REQUIRED_KEY_MSG}: username is required if remote'
           ' mode is enabled.'
+      )
+    if self.enable_hard_reset is None:
+      self.enable_hard_reset = (
+          self.remote_mode
+          or host_platform.get_host_platform().default_enable_hard_reset
       )
 
   def get(self, key: str, default_value: Any = None) -> Any:
