@@ -26,7 +26,6 @@ import pathlib
 import re
 import shlex
 import shutil
-import subprocess
 import time
 from typing import Any, Protocol
 
@@ -42,7 +41,9 @@ from mobly_bluetooth.lib import audio_recorder
 from mobly_bluetooth.lib import bes_constants as constants
 from mobly_bluetooth.lib import bes_hid_tool
 from mobly_bluetooth.lib import bes_log_pubsub
+from mobly_bluetooth.lib import bes_serial_transport
 from mobly_bluetooth.lib import file_clipper
+from mobly_bluetooth.lib import host_platform as host_platform_lib
 from mobly_bluetooth.lib import ssh as ssh_lib
 from mobly_bluetooth.lib import utils
 from typing_extensions import override
@@ -82,20 +83,10 @@ _DEFAULT_LOG_FILENAME = 'bes_log_{timestamp}.txt'
 # Default baud rate of the serial connection
 _DEFAULT_BAUD_RATE = 1152000
 
-# The commands to communicate with BES devboard via serial connection
-_SET_TTY_PERMISSIONS_COMMAND = 'sudo chmod a+rw {serial_port}'
-_CONFIG_SERIAL_PORT_COMMAND = 'stty -echo -F {serial_port} speed {speed} raw'
-_READ_SERIAL_COMMAND = 'cat {serial_port}'
-# Kills any serial reader of ours still holding the port, see
-# `_claim_serial_port()`. Anchored so that it matches the reader itself and
-# not the shell this command runs in.
-_CLAIM_SERIAL_PORT_COMMAND = 'pkill -u {username} -f {pattern} || true'
-# Same for the audio capture device, see `_claim_capture_device()`.
 # Only these PCM name prefixes open a card exclusively; see
 # `_claim_capture_device()` for why the others are left alone.
 _EXCLUSIVE_CAPTURE_DEVICE_PREFIXES = ('hw:', 'plughw:')
 _CLAIM_CAPTURE_DEVICE_COMMAND = 'pkill -u {username} -f {pattern} || true'
-_WRITE_SERIAL_COMMAND = "printf '%s\\r\\n' {command} > {serial_port}"
 
 # The wait time for a command to process
 _SEND_BES_COMMAND_INTERVAL = datetime.timedelta(seconds=1)
@@ -321,9 +312,7 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
   _ssh: ssh_lib.SSHProxy | None = None
   _ssh_host: SshHost | None = None
 
-  _log_collecting_process: (
-      subprocess.Popen[Any] | ssh_lib.RemotePopen | None
-  ) = None
+  _serial_transport: bes_serial_transport.BesSerialTransport | None = None
   _log_clipper: file_clipper.FileClipper | None = None
   _publisher: bes_log_pubsub.BesLogPublisher | None = None
   _output_filename: str | None = None
@@ -343,6 +332,8 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       self,
       config: bes_device_config.DeviceConfig,
       ssh_host: SshHost | None = None,
+      host_platform: host_platform_lib.HostPlatform | None = None,
+      serial_transport: bes_serial_transport.BesSerialTransport | None = None,
   ) -> None:
     """Initializes the device and brings the board up.
 
@@ -351,13 +342,25 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       ssh_host: In remote mode, a controller of the host the board is attached
         to whose SSH session this device should use instead of opening its own.
         See `SshHost`. Ignored in local mode.
+      host_platform: Optional host-OS capability provider. Defaults to the
+        active `host_platform.get_host_platform()`.
+      serial_transport: Optional serial transport override for log streaming
+        and UART command writes. When omitted, a `RemoteSshSerialTransport` is
+        used in `remote_mode`, and a `LocalShellSerialTransport` otherwise.
     """
     self.config = config
     self.bluetooth_address = self.config.bluetooth_address
     self._ssh_host = ssh_host if self.config.remote_mode else None
+    self._host_platform = (
+        host_platform
+        if host_platform is not None
+        else host_platform_lib.get_host_platform()
+    )
 
     # logging.log_path only exists when this is used in a Mobly test run.
-    log_path_base = getattr(logging, 'log_path', '/tmp/logs')
+    log_path_base = getattr(logging, 'log_path', None)
+    if log_path_base is None:
+      log_path_base = host_platform_lib.get_default_log_root()
     device_log_directory_name = mobly_logger.sanitize_filename(
         f'BesDevice_{config.bluetooth_address}'
     )
@@ -372,6 +375,24 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
             )
         },
     )
+    if serial_transport is not None:
+      self._serial_transport = serial_transport
+    elif self.config.remote_mode:
+      self._serial_transport = bes_serial_transport.RemoteSshSerialTransport(
+          get_ssh=lambda: self.ssh,
+          is_session_connected=lambda: self.is_session_connected,
+          serial_port=self.config.serial_port,
+          baud_rate=_DEFAULT_BAUD_RATE,
+          username=self.config.username,
+          remote_command_timeout_seconds=_REMOTE_COMMAND_TIMEOUT_SECONDS,
+          log=self.log,
+      )
+    else:
+      self._serial_transport = bes_serial_transport.LocalShellSerialTransport(
+          serial_port=self.config.serial_port,
+          baud_rate=_DEFAULT_BAUD_RATE,
+          log=self.log,
+      )
 
     try:
       self.start_bes_connection()
@@ -379,6 +400,8 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       return
     except Exception:
       self.destroy()
+      if not self.config.enable_hard_reset:
+        raise
       self.log.warning(
           'Failed to initialize BES device. Start to try hard power on the'
           ' board. If the board still fails to initialize, please contact lab'
@@ -425,7 +448,9 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     if self.config.remote_mode:
       self._audio_recorder = audio_recorder.AudioRecorder(self.ssh)
     else:
-      self._audio_recorder = audio_recorder.AudioRecorder()
+      self._audio_recorder = audio_recorder.AudioRecorder(
+          host_platform=self._host_platform
+      )
 
   @property
   def debug_tag(self) -> str:
@@ -505,7 +530,9 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
   @property
   def is_alive(self) -> bool:
     """True if the BES board is alive; False otherwise."""
-    return self._log_collecting_process is not None
+    return (
+        self._serial_transport is not None and self._serial_transport.is_alive
+    )
 
   @property
   def is_session_connected(self) -> bool:
@@ -552,7 +579,8 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       self._close_own_ssh()
     finally:
       # Dropped without a kill, see above.
-      self._log_collecting_process = None
+      if self._serial_transport is not None:
+        self._serial_transport.detach()
       self.stop_bes_connection()
 
   def reconnect(self) -> None:
@@ -584,7 +612,8 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       # own session opened on the way is closed too, rather than being handed
       # to the retry possibly dead.
       self._audio_recorder = None
-      self._log_collecting_process = None
+      if self._serial_transport is not None:
+        self._serial_transport.detach()
       self.stop_bes_connection()
       self._close_own_ssh()
       raise
@@ -637,79 +666,18 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
       self._ssh = ssh_connection
     return self._ssh
 
-  def _execute_command(
-      self, command: str, display_command: str | None = None
-  ) -> None:
-    """Executes a command to control the serial connection."""
-    if self.config.remote_mode:
-      if display_command is None:
-        self.ssh.execute_command(command)
-      else:
-        self.ssh.execute_command(command, display_command=display_command)
-      return
-
-    if display_command is None:
-      mobly_utils.run_command(command, shell=True)
-      return
-
-    self.log.debug('Running local command: %s', display_command)
-    result = subprocess.run(
-        command, shell=True, check=False, capture_output=True
-    )
-    if result.returncode != 0:
-      stderr_text = result.stderr.decode('utf-8', errors='replace').strip()
-      raise BesRuntimeError(
-          f'Local command failed (exit code {result.returncode}):'
-          f' {display_command} ({stderr_text})'
-      )
-
-  def _configure_serial_connection(self) -> None:
-    """Configures the serial connection with BES board."""
-    quoted_serial_port = shlex.quote(self.config.serial_port)
-    if not self.config.remote_mode:
-      # Set the TTY permissions to avoid permission denied error if the board
-      # is connected locally to Mobly host.
-      self._execute_command(
-          _SET_TTY_PERMISSIONS_COMMAND.format(serial_port=quoted_serial_port)
-      )
-    self._execute_command(
-        _CONFIG_SERIAL_PORT_COMMAND.format(
-            serial_port=quoted_serial_port,
-            speed=_DEFAULT_BAUD_RATE,
-        )
-    )
-
-  def _claim_serial_port(self) -> None:
-    """Makes sure no earlier reader of ours still holds the serial port.
-
-    Two readers on one serial port corrupt each other's stream, and a reader
-    can outlive the session that started it: when the network blackholes, this
-    side gives up the session and reconnects while the remote sshd, unaware,
-    keeps the old reader alive until its own TCP times out. Rather than
-    tracking that reader's PID across sessions and reboots, whoever is about
-    to open the port kills whatever reader of ours is on it. Idempotent, and
-    a no-op in the common case where nothing is there.
-    """
-    pattern = f'^cat {re.escape(self.config.serial_port)}$'
-    self.ssh.execute_command(
-        _CLAIM_SERIAL_PORT_COMMAND.format(
-            username=shlex.quote(self.config.username),
-            pattern=shlex.quote(pattern),
-        ),
-        timeout=_REMOTE_COMMAND_TIMEOUT_SECONDS,
-    )
-
   def _claim_capture_device(self, capture_device: str) -> None:
     """Makes sure no earlier recorder of ours still holds the capture device.
 
-    Same reasoning as `_claim_serial_port()`, but only for `hw:`/`plughw:`
-    devices. Those open the card directly and exclusively, so a surviving
-    `arecord` keeps it busy and the new one fails to start. Other PCMs, such as
-    `default` or a `dsnoop` device, can be opened by several recorders at once
-    on purpose; a survivor there does not block the new recorder, and killing
-    every `arecord` on that name could stop a recording someone else runs.
-    Several recorders on one host, each on its own sound card, are normal and
-    unaffected either way, since the match is on the device name.
+    Same reasoning as `RemoteSshSerialTransport._claim_serial_port()`, but only
+    for `hw:`/`plughw:` devices. Those open the card directly and exclusively,
+    so a surviving `arecord` keeps it busy and the new one fails to start.
+    Other PCMs, such as `default` or a `dsnoop` device, can be opened by
+    several recorders at once on purpose; a survivor there does not block the
+    new recorder, and killing every `arecord` on that name could stop a
+    recording someone else runs. Several recorders on one host, each on its own
+    sound card, are normal and unaffected either way, since the match is on the
+    device name.
 
     Args:
       capture_device: The ALSA capture device the recorder is about to open.
@@ -724,25 +692,6 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
         ),
         timeout=_REMOTE_COMMAND_TIMEOUT_SECONDS,
     )
-
-  def _start_log_streaming(self, local_log_path: pathlib.Path) -> None:
-    """Starts streaming the log output from the BES board."""
-    command = _READ_SERIAL_COMMAND.format(
-        serial_port=shlex.quote(self.config.serial_port)
-    )
-    if self.config.remote_mode:
-      self._claim_serial_port()
-      self._log_collecting_process = self.ssh.start_remote_process(
-          command, get_pty=True, output_file_path=str(local_log_path)
-      )
-    else:
-      self._log_collecting_process = mobly_utils.start_standing_subprocess(
-          f'{command} > {shlex.quote(str(local_log_path))}', shell=True
-      )
-
-    self._log_clipper = file_clipper.FileClipper(local_log_path)
-    self._publisher = bes_log_pubsub.BesLogPublisher(local_log_path)
-    self._publisher.start()
 
   def _wait_and_log_board_time(self, filename: str) -> None:
     """Logs the current time of the BES board for log alignment."""
@@ -768,8 +717,13 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     host_log_path = pathlib.Path(
         self.log_path, _DEFAULT_LOG_FILENAME.format(timestamp=timestamp)
     )
-    self._configure_serial_connection()
-    self._start_log_streaming(host_log_path)
+    try:
+      self._serial_transport.start(host_log_path)
+    except bes_serial_transport.Error as err:
+      raise BesDeviceError(str(err)) from err
+    self._log_clipper = file_clipper.FileClipper(host_log_path)
+    self._publisher = bes_log_pubsub.BesLogPublisher(host_log_path)
+    self._publisher.start()
 
   def _set_bt_address_to_configured_address(self) -> None:
     """Sets the Bluetooth and BLE address to the configured address."""
@@ -790,18 +744,9 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     skipped or fails.
     """
     try:
-      if self._log_collecting_process is not None:
-        if not self.config.remote_mode:
-          mobly_utils.stop_standing_subprocess(self._log_collecting_process)
-        elif self.is_session_connected:
-          self._log_collecting_process.kill()
-        else:
-          self.log.debug(
-              'Skipping the remote log process kill; the SSH session is gone.'
-          )
+      if self._serial_transport is not None:
+        self._serial_transport.stop()
     finally:
-      self._log_collecting_process = None
-
       if self._log_clipper is not None:
         self._log_clipper.close()
         self._log_clipper = None
@@ -872,11 +817,20 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
     recording_file = self._audio_recorder.recording_filename
     if recording_file is None:
       raise RuntimeError(_RECORDING_FILE_NOT_FOUND_MESSAGE)
+    local_filename = self._host_platform.sanitize_local_filename(
+        recording_file.name
+    )
+    local_path = pathlib.Path(output_directory, local_filename)
     if self.config.remote_mode:
-      self.ssh.pull_to_directory(str(recording_file), str(output_directory))
-    else:
+      if local_filename == recording_file.name:
+        self.ssh.pull_to_directory(str(recording_file), str(output_directory))
+      else:
+        self.ssh.pull(str(recording_file), str(local_path))
+    elif local_filename == recording_file.name:
       shutil.move(recording_file, output_directory)
-    return pathlib.Path(output_directory, recording_file.name)
+    else:
+      shutil.move(recording_file, local_path)
+    return local_path
 
   @override
   def create_output_excerpts(
@@ -931,42 +885,55 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
 
   def _generate_output_filename(self) -> None:
     timestamp = mobly_logger.get_log_file_timestamp()
-    self._output_filename = f'bes_log,{self.bluetooth_address},{timestamp}.txt'
+    self._output_filename = self._host_platform.sanitize_local_filename(
+        f'bes_log,{self.bluetooth_address},{timestamp}.txt'
+    )
     self._wait_and_log_board_time(self._output_filename)
 
   def _send_bes_command(
       self,
-      command: str | enum.StrEnum,
+      command: str | enum.StrEnum | bes_serial_transport.SerialCommand,
       wait_response: bool = True,
-      display_command: str | None = None,
   ) -> str:
-    """Sends the serial command to the BES devboard."""
+    """Sends the serial command to the BES devboard.
+
+    Args:
+      command: The command to send. Pass a `SerialCommand` with `redacted` set
+        for a command that carries a secret, so that logs and errors show the
+        redacted text.
+      wait_response: Whether to wait for the board's response to the command.
+
+    Returns:
+      The message of the board's response, or an empty string if the response
+      was not waited for.
+
+    Raises:
+      BesDeviceError: If the serial connection is not started.
+      BesRuntimeError: If the command could not be written to the serial port.
+      BesCommandError: If the board does not support the command or reports
+        that it failed.
+      CommandTimeoutError: If the board does not respond in time.
+    """
     if self._publisher is None:
       raise BesDeviceError(_PUBLISHER_NOT_STARTED_MESSAGE)
 
-    logged_command = str(command)
-    if display_command is not None:
-      logged_command = display_command
-    quoted_serial_port = shlex.quote(self.config.serial_port)
-    write_command = _WRITE_SERIAL_COMMAND.format(
-        command=shlex.quote(str(command)),
-        serial_port=quoted_serial_port,
-    )
-    display_write_command = None
-    if display_command is not None:
-      display_write_command = _WRITE_SERIAL_COMMAND.format(
-          command=shlex.quote(display_command),
-          serial_port=quoted_serial_port,
-      )
+    if isinstance(command, bes_serial_transport.SerialCommand):
+      serial_command = command
+    else:
+      serial_command = bes_serial_transport.SerialCommand(str(command))
+    logged_command = str(serial_command)
 
     with (
         self._publisher.bes_response() as response,
         self._publisher.event(pattern=_COMMAND_NOT_SUPPORTED_PATTERN) as event,
     ):
       time.sleep(_SEND_BES_COMMAND_INTERVAL.total_seconds())
-      self._execute_command(
-          write_command, display_command=display_write_command
-      )
+      try:
+        self._serial_transport.send_command(serial_command)
+      except bes_serial_transport.CommandError as err:
+        raise BesRuntimeError(str(err)) from err
+      except bes_serial_transport.Error as err:
+        raise BesDeviceError(str(err)) from err
       if not wait_response:
         return ''
       if not response.wait(timeout=_BES_EXECUTION_TIMEOUT):
@@ -1284,19 +1251,21 @@ class BesDevice(bluetooth_reference_device_base.BluetoothReferenceDeviceBase):
         self.reboot()
       return
 
-    redacted_key_command = (
-        f'{constants.BESCommand.SET_FP_PRIVATE_KEY}'
-        f' {utils.redact_fp_private_key(decoded_private_key)}'
+    set_key_command = bes_serial_transport.SerialCommand(
+        payload=(
+            f'{constants.BESCommand.SET_FP_PRIVATE_KEY} {decoded_private_key}'
+        ),
+        redacted=(
+            f'{constants.BESCommand.SET_FP_PRIVATE_KEY}'
+            f' {utils.redact_fp_private_key(decoded_private_key)}'
+        ),
     )
     for attempt in range(1, _SET_FP_PARAMS_MAX_ATTEMPTS + 1):
       self._send_bes_command(
           f'{constants.BESCommand.SET_FP_MODEL_ID} {reversed_model_id}'
       )
       time.sleep(_SEND_BES_COMMAND_INTERVAL.total_seconds())
-      self._send_bes_command(
-          f'{constants.BESCommand.SET_FP_PRIVATE_KEY} {decoded_private_key}',
-          display_command=redacted_key_command,
-      )
+      self._send_bes_command(set_key_command)
       # `reboot` clears the cache and refills it from the boot readback.
       self.reboot()
 

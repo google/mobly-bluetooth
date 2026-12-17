@@ -60,6 +60,7 @@ from typing import Any
 from mobly import logger as mobly_logger
 from mobly import utils
 
+from mobly_bluetooth.lib import host_platform as host_platform_lib
 from mobly_bluetooth.lib import ssh as ssh_lib
 
 # Error messages used in this module.
@@ -220,14 +221,25 @@ class AudioRecorder:
   recording_filename: pathlib.PurePath | None = None
   recorder_log_filename: pathlib.Path | None = None
 
-  def __init__(self, ssh: ssh_lib.SSHProxy | None = None) -> None:
+  def __init__(
+      self,
+      ssh: ssh_lib.SSHProxy | None = None,
+      host_platform: host_platform_lib.HostPlatform | None = None,
+  ) -> None:
     """Initializes the AudioRecorder instance.
 
     Args:
       ssh: The ssh connection to the remote host. If None, the audio recorder
         will be started on the local host.
+      host_platform: Optional host-OS capability provider. Defaults to the
+        active `host_platform.get_host_platform()`.
     """
     self._ssh = ssh
+    self._host_platform = (
+        host_platform
+        if host_platform is not None
+        else host_platform_lib.get_host_platform()
+    )
 
   @property
   def is_alive(self) -> bool:
@@ -274,14 +286,25 @@ class AudioRecorder:
         If empty, the recorder log file will be stored in the temp directory.
 
     Raises:
-      AudioRecorderStartupError: Raised when the recorder has been started.
+      AudioRecorderStartupError: Raised when the recorder has been started or
+        when local recording is attempted on a host without ALSA support.
       AudioDeviceNotAvailableError: Raised when the specified audio
         capture device is not available.
     """
     if self.is_alive:
       raise AudioRecorderStartupError(_START_RECORDER_IS_RUNNIN_MSG)
+    if (
+        self._ssh is None
+        and not self._host_platform.supports_local_audio_recording
+    ):
+      raise AudioRecorderStartupError(
+          'Local audio recording uses ALSA `arecord` and is only supported on'
+          ' Linux. Use remote_mode on non-Linux hosts.'
+      )
 
-    capture_device = get_capture_device(capture_device_name, self._ssh)
+    capture_device = get_capture_device(
+        capture_device_name, self._ssh, host_platform=self._host_platform
+    )
     self._config = AudioRecorderConfig(
         prefix=prefix,
         capture_device=capture_device,
@@ -409,6 +432,7 @@ class AudioRecorder:
 
 def list_capture_devices(
     ssh: ssh_lib.SSHProxy | None = None,
+    host_platform: host_platform_lib.HostPlatform | None = None,
 ) -> list[CaptureDevice]:
   """Lists the capture hardware devices on the local or remote host.
 
@@ -425,11 +449,27 @@ def list_capture_devices(
   Args:
     ssh: The ssh connection to the remote host. If None, the local host will be
       used.
+    host_platform: Optional host-OS capability provider. Defaults to the active
+      `host_platform.get_host_platform()`.
 
   Returns:
     A list of CaptureDevice instances of available capture hardware devices.
+
+  Raises:
+    AudioDeviceNotAvailableError: If listing local audio capture devices is
+      attempted on a host without local ALSA recording support.
   """
   if ssh is None:
+    platform = (
+        host_platform
+        if host_platform is not None
+        else host_platform_lib.get_host_platform()
+    )
+    if not platform.supports_local_audio_recording:
+      raise AudioDeviceNotAvailableError(
+          'Listing local audio capture devices uses ALSA `arecord` and is only'
+          ' supported on Linux.'
+      )
     _, raw_output, _ = utils.run_command(
         'arecord -l', shell=True, universal_newlines=True
     )
@@ -456,11 +496,26 @@ def list_capture_devices(
 def get_capture_device(
     capture_device_name: str,
     ssh: ssh_lib.SSHProxy | None = None,
+    host_platform: host_platform_lib.HostPlatform | None = None,
 ) -> str:
-  """Returns the given capture device, or raise an error if not found."""
+  """Returns the given capture device, or raises an error if not found.
+
+  Args:
+    capture_device_name: The card name, PCM name, or `'default'`.
+    ssh: The ssh connection to the remote host, or None for the local host.
+    host_platform: Optional host-OS capability provider. Defaults to the active
+      `host_platform.get_host_platform()`.
+
+  Returns:
+    The resolved ALSA capture device name.
+
+  Raises:
+    AudioDeviceNotAvailableError: If the requested capture device is not found
+      or local listing is attempted on a host without ALSA support.
+  """
   if capture_device_name == _DEFAULT_CAPTURE_DEVICE_NAME:
     return _DEFAULT_CAPTURE_DEVICE_NAME
-  for device in list_capture_devices(ssh):
+  for device in list_capture_devices(ssh, host_platform=host_platform):
     if device.is_valid_pcm_name(capture_device_name):
       return capture_device_name
     if device.card_name == capture_device_name:
